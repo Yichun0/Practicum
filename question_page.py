@@ -34,7 +34,13 @@ def make_download_filename(result_title: str) -> str:
     return f"{short_name}_{timestamp}.csv"
 
 from LLM_algorithm import (
+    active_cohort_patients,
     ask_database,
+    compose_reproducible_sql,
+    extract_patients,
+    new_active_cohort,
+    undo_last_cohort_step,
+    update_active_cohort,
     create_visualization,
     get_schema_for_question,
     route_task,
@@ -56,6 +62,12 @@ if "conversation_history" not in st.session_state:
 
 if "display_history" not in st.session_state:
     st.session_state.display_history = []
+
+if "active_cohort" not in st.session_state:
+    st.session_state.active_cohort = new_active_cohort()
+
+if "cohort_summary_notice" not in st.session_state:
+    st.session_state.cohort_summary_notice = ""
 
 if "latest_output" not in st.session_state:
     st.session_state.latest_output = None
@@ -80,6 +92,43 @@ if "clarification_state" not in st.session_state:
 # ----------------------------
 
 with st.sidebar:
+    st.header("Active Cohort")
+    st.checkbox(
+        "Build on the active cohort",
+        value=True,
+        key="build_on_cohort",
+        disabled=st.session_state.clarification_state["pending_question"] is not None,
+        help="On: new questions narrow the active cohort. Off: every question starts fresh.",
+    )
+
+    _patients = active_cohort_patients(st.session_state.active_cohort)
+    if _patients is None:
+        st.caption("No active cohort yet.")
+    else:
+        st.metric("Patients", f"{len(_patients):,}")
+        for step_number, step in enumerate(st.session_state.active_cohort["steps"], start=1):
+            with st.expander(f"Step {step_number}: {step['question'][:45]}"):
+                for f in step["filters"]:
+                    st.write(f"• {f['label']}: {f['value']}")
+                st.caption(f"{len(step['patients']):,} patients after this step")
+                st.code(step["sql"], language="sql")
+
+        with st.expander("Full SQL for the current cohort"):
+            st.caption("Self-contained: each step is nested into the next.")
+            st.code(compose_reproducible_sql(st.session_state.active_cohort), language="sql")
+
+        undo_col, reset_col = st.columns(2)
+        if undo_col.button("Undo last step"):
+            undo_last_cohort_step(st.session_state.active_cohort)
+            st.rerun()
+        if reset_col.button("New cohort"):
+            st.session_state.active_cohort = new_active_cohort()
+            st.rerun()
+
+    if st.session_state.cohort_summary_notice:
+        st.warning(st.session_state.cohort_summary_notice)
+
+    st.divider()
     st.header("Previous Questions")
 
     if st.button("Clear Conversation"):
@@ -95,6 +144,8 @@ with st.sidebar:
         }
         st.session_state.latest_output = None
         st.session_state.latest_question = None
+        st.session_state.active_cohort = new_active_cohort()
+        st.session_state.cohort_summary_notice = ""
         st.rerun()
 
     if not st.session_state.display_history:
@@ -201,6 +252,23 @@ st.write(
     "Ask a question about the available cancer cohort data."
 )
 
+if active_cohort_patients(st.session_state.active_cohort) is not None:
+    with st.container(border=True):
+        st.markdown(
+            f"**Active cohort: {len(active_cohort_patients(st.session_state.active_cohort)):,} patients**"
+        )
+        for step_number, step in enumerate(st.session_state.active_cohort["steps"], start=1):
+            for f in step["filters"]:
+                st.write(f"- Step {step_number} · {f['label']}: {f['value']}")
+
+with st.expander("Medication query guidance", expanded=True):
+    st.write(
+        "When asking about medications, specify whether to include monotherapy, "
+        "combination therapy, or both, along with any relevant treatment line, "
+        "timing, or co-medication requirements. Review the generated SQL: "
+        "the assistant may still interpret your request incorrectly."
+    )
+
 
 # Show the active clarification workflow, if one exists.
 clarification_state = st.session_state.clarification_state
@@ -215,7 +283,7 @@ if clarification_state["pending_question"] is not None:
                     f"✓ **{item['label']}:** {item['value']}"
                 )
 
-    st.info(
+    st.warning(
         "Clarification needed: "
         f"{clarification_state['pending_question']}"
     )
@@ -272,7 +340,22 @@ if submit_question:
                 conversation_history=st.session_state.conversation_history,
                 clarification_state=clarification_state,
                 task=task,
+                active_cohort=(
+                    st.session_state.active_cohort
+                    if st.session_state.build_on_cohort else None
+                ),
             )
+
+            if output["status"] == "completed":
+                if not st.session_state.build_on_cohort and output.get("cohort_mode") == "refine":
+                    output["cohort_mode"] = "new"
+                st.session_state.cohort_summary_notice = update_active_cohort(
+                    st.session_state.active_cohort, output
+                )
+            elif output["status"] == "execution_failed":
+                st.session_state.cohort_summary_notice = (
+                    "The latest query failed; the active cohort is unchanged."
+                )
 
             st.session_state.latest_question = display_question
             st.session_state.latest_output = output
@@ -397,6 +480,21 @@ if output is not None:
             display_df,
             use_container_width=True,
         )
+
+        # "How many of these patients ..." results are shown first; the user
+        # decides whether they become the new active cohort.
+        offered = (
+            extract_patients(result_df) if output.get("cohort_mode") == "offer" else None
+        )
+        if offered is not None:
+            st.info(f"{len(offered):,} patients in the active cohort match.")
+            if st.button(f"Narrow active cohort to these {len(offered):,} patients"):
+                applied = {**output, "cohort_mode": "refine"}
+                st.session_state.cohort_summary_notice = update_active_cohort(
+                    st.session_state.active_cohort, applied
+                )
+                st.session_state.latest_output = applied
+                st.rerun()
 
         if output["task"] == "visualization":
             st.subheader("Visualization")
