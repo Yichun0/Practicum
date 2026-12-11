@@ -142,7 +142,14 @@ SQL_OUTPUT_FORMAT = {
         },
         "clarification_question": {
             "type": "string"
-        } # Follow up/clarification question present to user
+        }, # Follow up/clarification question present to user
+        "cohort_mode": {
+            "type": "string",
+            "enum": ["new", "refine", "offer", "none"]
+        }, # new / refine = changes the cohort, offer = subset shown with an apply button, none = no cohort change
+        "cohort_sql": {
+            "type": "string"
+        } # for "offer": query returning the patients behind the displayed answer
     },
     "required": [
         "sql",
@@ -154,7 +161,9 @@ SQL_OUTPUT_FORMAT = {
         "resolved_items",
         "clarification_question",
         "applied_filters",
-        "chart_title"
+        "chart_title",
+        "cohort_mode",
+        "cohort_sql"
     ],
     "additionalProperties": False
 }
@@ -193,6 +202,11 @@ For every response:
 
 - applied_filters must list the cohort-defining filters and matching policies
   actually used in the generated SQL.
+  When cohort_mode is "refine", list ONLY the criteria added in this step; the
+  application already stores the earlier ones. Otherwise return the complete
+  set, including the dataset when applicable.
+  Describe the dates, age calculation and medication matching as implemented;
+  never claim that a criterion was applied if it is absent from the SQL.
 
 - Each item must include:
   - label: short filter name;
@@ -254,14 +268,13 @@ TEXT, MEDICATION, AND AGE RULES
 
 12.Medication matching default:
 
-    For a named medication filter, use case-insensitive contains matching and
-    include combination-treatment records containing that medication.
+    Use case-insensitive contains matching (na=False) on the medication name field, 
+    and require non-null administration dates when temporal ordering is needed.
 
-    For example, a question about nivolumab includes records such as
-    “Nivolumab + Ipilimumab” as well as nivolumab-alone records.
-
-    Use medication-alone matching only when the user explicitly says “alone,”
-    “only,” “monotherapy,” or “exact match.”
+    If the user has not specified monotherapy vs. combination therapy 
+    (including after clarifying which specific medications/ICIs to include), 
+    ask for clarification before generating final results: whether to include 
+    combination-treatment records containing those drugs or restrict to monotherapy only.
 
     Always disclose the medication-matching policy used in the interpretation and
     applied_filters output fields.
@@ -328,7 +341,207 @@ VISUALIZATION AND OUTPUT RULES
 22. Return only the required JSON format. Always provide result_title as a
     concise, human-readable result label suitable for a CSV filename. For
     visualization tasks, result_title may equal chart_title.
+irAE ICD CODE-MAPPING RULES
+
+23. Use "reference"."irae_code_map" as a lookup table, not as patient data.
+    For questions about irAE-related diagnoses or toxicity categories. 
+    Do not use it to identify non-irAE conditions. Use it to interpret a symptom
+    only when the mapping explicitly includes that term; do not infer a diagnosis from a symptom.
+
+24. Search for a named condition in ICDDescription and ICDGroup; search for
+    a toxicity category in OldCategory and ASCOCategory. Allow common clinical
+    abbreviations and obvious spelling variations in text labels only. Use only
+    ICD codes returned by the mapping.
+
+25. Join the mapping to the target dataset’s Diagnosis table using exact,
+    case-insensitive code equality after trimming whitespace, and exact 
+    equality on the precomputed version fields (DiagnosisCodeSystemNormalized = ICDVersionNormalized). 
+    Exclude rows with NULL join keys. Do not use partial or prefix code matches, and do not re-normalize version labels.
+
+26. If the lookup has no clear match, returns multiple plausible conditions, 
+    or leaves the requested definition unclear, ask for clarification rather than guessing. 
+    For patient lists or counts, return/count each patient once; for diagnosis-level 
+    or timing questions, preserve separate diagnosis records unless the user specifies otherwise.
+
+27. For patient-level questions, return each PatientID only once for the matched condition.
+    Use COUNT(DISTINCT PatientID) for counts and a distinct patient list for “who” questions, 
+    even when multiple diagnosis rows or ICD codes match. If the user asks for 
+    diagnosis records, dates, or event counts, preserve those rows instead of collapsing to one row per patient.
+
 """
+
+COHORT_CONTINUITY_RULES = """
+
+COHORT CONTINUITY RULES
+
+28. If an ACTIVE COHORT section lists steps, a table named active_cohort
+    (columns: Dataset, PatientID) already holds that cohort. Its criteria are
+    already applied and must NOT be re-implemented.
+
+29. Set cohort_mode for every response. NEVER ask the user to choose a cohort
+    mode, and never use the words "refine", "new cohort" or "active cohort" in
+    a clarification question: decide from the wording using these defaults.
+    - "refine": an ACTIVE COHORT exists and the user explicitly narrows or
+      defines the population ("narrow to", "keep only", "filter these", "give
+      me a cohort of ... among them") or asks to list/show the patients from
+      it who meet an extra criterion. Start FROM active_cohort and join other
+      tables on PatientID and on the dataset schema matching
+      active_cohort.Dataset. Never rebuild earlier criteria.
+    - "offer": an ACTIVE COHORT exists and the user asks how many / what
+      share of those patients meet an extra yes/no criterion ("in these
+      patients, how many received nivolumab"). Put the answer the user asked
+      for in sql (usually one patient count). ALSO put in cohort_sql a query
+      returning one row per matching patient with columns Dataset and
+      PatientID, starting FROM active_cohort. cohort_sql must contain exactly
+      the patients counted in the answer. The application shows the count and
+      offers to narrow the cohort. For every other mode, cohort_sql is "".
+    - "none": the answer is a distribution, average, chart or other summary
+      that does not select patients. It may still read FROM active_cohort when
+      the user refers to those patients.
+    - "new": the user asks for a population unrelated to the active cohort,
+      or no active cohort exists. Do not use active_cohort.
+
+30. For cohort_mode "new" or "refine", return a Dataset column (the
+    dataset schema name as a string literal) and a PatientID column, one row
+    per patient, plus any requested detail columns.
+
+31. If a new criterion depends on how an earlier criterion was anchored (for
+    example "age at first nivolumab" when age was calculated at diagnosis),
+    ask for clarification instead of silently changing the earlier criterion.
+"""
+COHORT_CONTINUITY_RULES += """
+32. Precedence over rules 6-9, 12 and 15. Do not ask for clarification about
+    anything listed in REQUEST FACTS or stated in the request:
+    - If REQUEST FACTS has medication_scope, or the request says "both",
+      "monotherapy and combination", "with or without other drugs" or
+      similar, the monotherapy/combination choice is SPECIFIED. Apply it, do
+      not ask, and report it in applied_filters with source "user".
+    - A yes/no criterion such as "received nivolumab" needs no record-selection
+      rule (any qualifying record counts); do not ask about earliest/latest.
+
+33. "Both", "either" and "any" in a medication request widen the criterion;
+    they do NOT ask for a breakdown. Return one combined count (distinct
+    patients) unless the user asks to compare, split, break down or group.
+    If a breakdown is requested, patients may appear in more than one group;
+    say so in query_explanation.
+"""
+SQL_SYSTEM_INSTRUCTIONS += COHORT_CONTINUITY_RULES
+
+
+# ---- Active cohort: structured, code-owned memory ----------------------
+# steps = [{"question", "filters", "sql", "patients" (DataFrame), "mode"}]
+# The cohort is the patients of the last step. It is never regenerated by the
+# LLM; refinements are SQL run on top of it.
+
+def new_active_cohort():
+    return {"steps": []}
+
+
+def active_cohort_patients(active_cohort):
+    steps = (active_cohort or {}).get("steps") or []
+    return steps[-1]["patients"] if steps else None
+
+
+def active_cohort_filters(active_cohort):
+    """Cumulative criteria, built from stored steps (not restated by the LLM)."""
+    return [
+        {**f, "step": number}
+        for number, step in enumerate((active_cohort or {}).get("steps", []), start=1)
+        for f in step["filters"]
+    ]
+
+
+def build_active_cohort_context(active_cohort):
+    patients = active_cohort_patients(active_cohort)
+    if patients is None:
+        return "No active cohort."
+    lines = [
+        "A table named active_cohort(Dataset, PatientID) exists and contains "
+        f"{len(patients):,} patients.",
+        "How it was built (ALREADY APPLIED; do not re-implement):",
+    ]
+    for number, step in enumerate(active_cohort["steps"], start=1):
+        lines.append(f"Step {number}: {step['question']}")
+        lines.extend(f"  - {f['label']}: {f['value']}" for f in step["filters"])
+    return "\n".join(lines)
+
+
+def extract_patients(result):
+    """Distinct (Dataset, PatientID) rows of a result, or None if absent."""
+    columns = {c.lower(): c for c in result.columns}
+    if "patientid" not in columns or "dataset" not in columns:
+        return None
+    return (
+        result[[columns["dataset"], columns["patientid"]]]
+        .set_axis(["Dataset", "PatientID"], axis=1)
+        .drop_duplicates()
+        .reset_index(drop=True)
+    )
+
+
+def compose_reproducible_sql(active_cohort):
+    """One self-contained query for the current cohort: each step's SQL is
+    wrapped as the active_cohort CTE of the next step."""
+    sql = None
+    for step in active_cohort.get("steps", []):
+        own = step["sql"].strip().rstrip(";")
+        if sql is None or step["mode"] == "new":
+            sql = own
+            continue
+        cohort = f"SELECT DISTINCT Dataset, PatientID FROM (\n{sql}\n)"
+        head = own.upper()
+        if head.startswith("WITH RECURSIVE "):
+            sql = f"WITH RECURSIVE active_cohort AS (\n{cohort}\n),\n{own[15:].lstrip()}"
+        elif head.startswith("WITH "):
+            sql = f"WITH active_cohort AS (\n{cohort}\n),\n{own[5:].lstrip()}"
+        else:
+            sql = f"WITH active_cohort AS (\n{cohort}\n)\n{own}"
+    return sql or ""
+
+
+def update_active_cohort(active_cohort, output):
+    """Call after ask_database(). Returns a notice string ("" if nothing to say)."""
+    mode = output.get("cohort_mode")
+    if output.get("status") != "completed" or mode not in {"new", "refine"}:
+        return ""
+
+    patients = extract_patients(output["result"])
+    if patients is None:
+        return ("The result has no Dataset/PatientID columns, so the active "
+                "cohort was not updated.")
+
+    notice = ""
+    previous = active_cohort_patients(active_cohort)
+    if mode == "refine" and previous is not None:
+        # Safety net: a refinement can only narrow the previous cohort.
+        narrowed = patients.merge(previous, on=["Dataset", "PatientID"])
+        if len(narrowed) != len(patients):
+            notice = (f"{len(patients) - len(narrowed)} patients in the result were "
+                      "not in the previous cohort and were dropped. Review the SQL.")
+        patients = narrowed
+        steps = active_cohort["steps"]
+    else:
+        steps = []                      # "new" starts a fresh lineage
+
+    steps.append({
+        "question": output["question"],
+        "filters": output.get("applied_filters", []),
+        "sql": output["executed_sql"],
+        "patients": patients,
+        "mode": mode,
+        "repaired": output.get("repaired", False),
+    })
+    active_cohort["steps"] = steps
+    if output.get("repaired"):
+        notice = (notice + " " if notice else "") + (
+            "The SQL was repaired; confirm it still matches the reported criteria.")
+    return notice
+
+
+def undo_last_cohort_step(active_cohort):
+    if active_cohort["steps"]:
+        active_cohort["steps"].pop()
+
 
 # generating sql
 
@@ -355,6 +568,9 @@ def build_context(history, max_turns=3):
                 Interpretation:
                 {turn["interpretation"]}
 
+                Confirmed clarification answers:
+                {json.dumps(turn.get("clarifications", []), ensure_ascii=False)}
+
                 Executed SQL:
                 {turn["sql"]}
 
@@ -372,6 +588,30 @@ CHART_COLORS = [
     "#1384ED",  # teal
     "#E296A8",  # pink
 ]
+
+def extract_request_facts(question):
+    """Facts the user stated outright, so the LLM never asks for them again."""
+    q = question.lower()
+    mono = r"(?:mono\s*-?\s*therap\w*|single[- ]agent)"
+    combo = r"combin\w*"
+    gap = r"\W+(?:\w+\W+){0,3}"
+    both = (
+        re.search(rf"{mono}{gap}(?:and|or|&|/|plus){gap}{combo}", q)
+        or re.search(rf"{combo}{gap}(?:and|or|&|/|plus){gap}{mono}", q)
+        or re.search(r"\bboth\b.{0,40}(?:mono|combin)", q)
+        or re.search(r"(?:with or without|including|regardless of).{0,30}"
+                     r"(?:combin|other (?:drugs|medications|treatments))", q)
+    )
+    if both:
+        return {"medication_scope": (
+            "BOTH monotherapy and combination therapy are included, as the "
+            "user stated. Do not ask about this.")}
+    if re.search(r"mono\w*\s*(?:therapy)?\s*only|only\s+(?:as\s+)?(?:a\s+)?mono", q):
+        return {"medication_scope": "Monotherapy ONLY, as the user stated."}
+    if re.search(r"combin\w*\s*(?:therapy|treatment|regimen)?\s*only|only\s+(?:in\s+)?combin", q):
+        return {"medication_scope": "Combination therapy ONLY, as the user stated."}
+    return {}
+
 
 def normalize_clarification_state(clarification_state):
     """Keep clarification state backward-compatible across Streamlit reruns."""
@@ -631,7 +871,7 @@ def get_visualization_instructions(chart_type: str | None) -> str:
     """.strip()
 
 # generate sql based on user's request
-def generate_sql(question, relevant_schema,conversation_history, clarification_state, task = "table_qa"):
+def generate_sql(question, relevant_schema, conversation_history, clarification_state, task="table_qa", active_cohort=None):
     # question passed in from terminal
 
     # keep track of the conversation
@@ -644,6 +884,7 @@ def generate_sql(question, relevant_schema,conversation_history, clarification_s
         clarification_state
     )
     effective_request = build_effective_request(clarification_state)
+    active_cohort_context = build_active_cohort_context(active_cohort)
 
     output_schema_text = json.dumps(
         SQL_OUTPUT_FORMAT,
@@ -701,8 +942,19 @@ still-unresolved choice that would materially change the result.
             Treat REQUEST TO FULFILL, not the latest short clarification reply
             in isolation, as the question you must answer.
 
+            If the user refers to "these patients", "this cohort", or the
+            previous result, start FROM the active_cohort table described under
+            ACTIVE COHORT. Do not ask again for the dataset or any decision
+            already established there. If no active cohort exists, ask which
+            population to use instead of guessing.
+
             CLARIFICATION STATE:
             {clarification_context}
+
+            ACTIVE COHORT:
+            {active_cohort_context}
+
+            Follow the COHORT CONTINUITY RULES.
 
             {task_instructions}
             
@@ -781,7 +1033,7 @@ def validate_sql(sql):
     # marks that the sql is ready to be ran
 
 # executing the sql
-def execute_sql(sql):
+def execute_sql(sql, active_cohort_df=None):
     # Check that SQL was actually provided
     if not isinstance(sql, str) or not sql.strip():
         raise ValueError(
@@ -792,12 +1044,20 @@ def execute_sql(sql):
 
     validate_sql(sql)
 
-    return connection.execute(sql).fetchdf()
+    # Use a private cursor so the registered cohort is never shared between
+    # Streamlit sessions that use the same module-level connection.
+    cursor = connection.cursor()
+    try:
+        if active_cohort_df is not None:
+            cursor.register("active_cohort", active_cohort_df)
+        return cursor.execute(sql).fetchdf()
+    finally:
+        cursor.close()
 # execute the sql after validating it
 # sql sent to DuckDB and return the dataframe
 
 # fix the sql if it's rejected by Duck DB
-def repair_sql(question,failed_sql,error_message,relevant_schema):
+def repair_sql(question,failed_sql,error_message,relevant_schema,cohort_note=""):
     repair_messages = [
         {
             "role": "system",
@@ -816,6 +1076,8 @@ def repair_sql(question,failed_sql,error_message,relevant_schema):
             "content": f"""
                 SCHEMA:
                 {relevant_schema}
+
+                {cohort_note}
 
                 ORIGINAL QUESTION:
                 {question}
@@ -861,9 +1123,13 @@ def repair_sql(question,failed_sql,error_message,relevant_schema):
         ) from error
 
 # execute the repaired sql 
-def execute_with_one_repair(question,sql,relevant_schema):
+def execute_with_one_repair(question,sql,relevant_schema,active_cohort_df=None):
+    cohort_note = (
+        "The table active_cohort(Dataset, PatientID) is available; keep using it."
+        if active_cohort_df is not None else ""
+    )
     try:
-        result = execute_sql(sql)
+        result = execute_sql(sql, active_cohort_df)
 
         return {
             "success": True,
@@ -888,11 +1154,12 @@ def execute_with_one_repair(question,sql,relevant_schema):
                         question=question,
                         failed_sql=sql,
                         error_message=str(first_error),
-                        relevant_schema=relevant_schema
+                        relevant_schema=relevant_schema,
+                        cohort_note=cohort_note
                     )
                     
             corrected_sql = repair.get("sql", "")
-            result = execute_sql(corrected_sql)
+            result = execute_sql(corrected_sql, active_cohort_df)
             # execute the "corrected" sql
             # if the the corrected sql worked
             return {
@@ -924,7 +1191,8 @@ def ask_database(
     relevant_schema,
     conversation_history,
     clarification_state,
-    task="table_qa"
+    task="table_qa",
+    active_cohort=None,
 ):
     normalize_clarification_state(clarification_state)
 
@@ -971,6 +1239,7 @@ def ask_database(
             get_chart_type(question) if task == "visualization" else None
         )
         clarification_state["request_facts"] = {
+            **extract_request_facts(question),
             "task": task,
             "requested_chart_type": original_chart_type or "",
             "chart_type_is_already_specified": bool(original_chart_type),
@@ -981,7 +1250,8 @@ def ask_database(
         relevant_schema=relevant_schema,
         conversation_history=conversation_history,
         clarification_state=clarification_state,
-        task=task
+        task=task,
+        active_cohort=active_cohort,
     )
 
     # Keep the answers explicitly confirmed by the user.  The model may
@@ -1034,10 +1304,17 @@ def ask_database(
     print("\nQuery explanation:")
     print(query_plan["query_explanation"])
 
+    # "new" ignores the active cohort; otherwise it is available to the SQL.
+    cohort_mode = query_plan.get("cohort_mode", "none")
+    active_cohort_df = (
+        active_cohort_patients(active_cohort) if cohort_mode != "new" else None
+    )
+
     execution = execute_with_one_repair(
         question=original_question,
         sql=generated_sql,
-        relevant_schema=relevant_schema
+        relevant_schema=relevant_schema,
+        active_cohort_df=active_cohort_df,
     )
 
     if execution["success"]:
@@ -1050,6 +1327,19 @@ def ask_database(
     else:
         status = "execution_failed"
         original_sql = execution["original_sql"]
+
+    offer_patients, offer_sql = None, ""
+    if (
+        execution["success"]
+        and cohort_mode == "offer"
+        and active_cohort_df is not None
+        and (query_plan.get("cohort_sql") or "").strip()
+    ):
+        try:
+            offer_sql = query_plan["cohort_sql"].strip()
+            offer_patients = extract_patients(execute_sql(offer_sql, active_cohort_df))
+        except Exception as error:
+            print("cohort_sql failed; no narrow button offered:", error)
 
     output = {
         "status": status,
@@ -1074,6 +1364,9 @@ def ask_database(
             "query-result"
         ),
         "applied_filters": query_plan.get("applied_filters",[]),
+        "cohort_mode": cohort_mode,
+        "offer_patients": offer_patients,
+        "offer_sql": offer_sql,
         "resolved_items": resolved_items
     }
 
@@ -1081,7 +1374,8 @@ def ask_database(
         conversation_history.append({
             "question": original_question,
             "interpretation": query_plan["interpretation"],
-            "sql": execution["executed_sql"]
+            "sql": execution["executed_sql"],
+            "clarifications": list(clarification_state["history"]),
         })
 
         conversation_history[:] = conversation_history[-3:]
@@ -1100,7 +1394,6 @@ def route_task(question):
     question = question.lower()
 
     visualization_patterns = [
-        r"\bcreate\b",
         r"\bchart\b",
         r"\bgraph\b",
         r"\bplot\b",
@@ -1117,6 +1410,27 @@ def route_task(question):
         return "visualization"
 
     return "table_qa"
+
+def build_chart_grid(result_df, value_column, chart_name):
+    required_columns = {"x", "y", value_column}
+
+    if not required_columns.issubset(result_df.columns):
+        raise ValueError(
+            f"A {chart_name} requires columns "
+            f"{sorted(required_columns)}. "
+            f"Received: {list(result_df.columns)}"
+        )
+
+    if result_df.duplicated(subset=["x", "y"]).any():
+        raise ValueError(
+            f"A {chart_name} requires exactly one row per x/y combination."
+        )
+
+    return result_df.pivot(
+        index="y",
+        columns="x",
+        values=value_column
+    )
 
 def create_visualization(result_df, chart_type, question,chart_title=""):
 
